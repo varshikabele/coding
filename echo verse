@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""
+Echo Verse — AI-powered Audiobook (Prototype)
+- Offline TTS via pyttsx3 (no API keys)
+- Splits long text into chapters and chunks
+- Optional: normalize audio, add subtle background ambience, export MP3 (requires pydub + ffmpeg)
+
+Run:
+    python echo_verse.py --input book.txt --title "My Book" --voice any --rate 170 --format mp3 --bgm
+"""
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+# ---- Optional audio enhancements (pydub + ffmpeg) ----
+HAVE_PYDUB = True
+try:
+    from pydub import AudioSegment, effects#!/usr/bin/env python3try:
+    from pydub import AudioSegment, effects  # type: ignore
+    from pydub.generators import Sine  # type: ignore
+    HAVE_PYDUB = True
+except ImportError:
+    HAVE_PYDUB = False
+
+"""
+Echo Verse — AI-powered Audiobook (Prototype)
+"""
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+# ---- Optional audio enhancements (pydub + ffmpeg) ----
+try:
+    from pydub import AudioSegment, effects  # type: ignore
+    from pydub.generators import Sine  # type: ignore
+    HAVE_PYDUB = True
+except ImportError:
+    HAVE_PYDUB = False
+
+# ---- Text-to-Speech (offline) ----
+try:
+    import pyttsx3  # type: ignore
+except ImportError:
+    raise ImportError(
+        "The 'pyttsx3' package is required. Install it with: pip install pyttsx3"
+    )
+
+    from pydub.generators import Sine
+except Exception:
+    HAVE_PYDUB = False
+
+# ---- Text-to-Speech (offline) ----
+import pyttsx3
+
+
+# ---------------------------
+# Utility helpers
+# ---------------------------
+def safe_filename(name: str) -> str:
+    name = re.sub(r"[^\w\-\. ]+", "", name, flags=re.UNICODE).strip()
+    return re.sub(r"\s+", "_", name)
+
+def read_input_text(path: Path) -> str:
+    if not path.exists() or not path.is_file():
+        raise FileNotFoundError(f"Input file not found: {path}")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    # Normalize line endings and whitespace
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return text
+
+def split_into_chapters(text: str) -> List[str]:
+    """
+    Split on chapter-like headings OR large blank-line breaks.
+    If no headings, returns one 'chapter'.
+    """
+    # Try splitting on common chapter headings
+    chapter_regex = re.compile(
+        r"(?mi)^(?:chapter\s+\d+|prologue|epilogue|part\s+\d+)\b.*$"
+    )
+    lines = text.split("\n")
+    indexes = [i for i, line in enumerate(lines) if chapter_regex.search(line.strip())]
+    chapters = []
+    if indexes:
+        indexes.append(len(lines))
+        for a, b in zip(indexes[:-1], indexes[1:]):
+            chunk = "\n".join(lines[a:b]).strip()
+            if chunk:
+                chapters.append(chunk)
+    else:
+        # Fallback: split by two or more blank lines
+        parts = re.split(r"\n{2,}", text)
+        # Merge smaller parts into roughly chapter-sized sections
+        acc = []
+        cur = []
+        char_cap = 8000
+        for p in parts:
+            if sum(len(x) for x in cur) + len(p) > char_cap and cur:
+                acc.append("\n\n".join(cur).strip())
+                cur = [p]
+            else:
+                cur.append(p)
+        if cur:
+            acc.append("\n\n".join(cur).strip())
+        chapters = [c for c in acc if c.strip()]
+    return chapters or [text]
+
+def chunk_text_for_tts(text: str, max_chars: int = 1800) -> List[str]:
+    """
+    pyttsx3 handles long text, but chunking is safer.
+    Split on sentence boundaries near max_chars.
+    """
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= max_chars:
+        return [text]
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = min(len(text), start + max_chars)
+        # Try to backtrack to a sentence boundary
+        match = re.search(r"[\.!?]\s", text[start:end][::-1])
+        if match:
+            # position from start
+            boundary = end - match.start() - 1
+        else:
+            boundary = end
+        chunks.append(text[start:boundary].strip())
+        start = boundary
+    return [c for c in chunks if c]
+
+def list_voices(engine) -> List[str]:
+    voices = engine.getProperty("voices")
+    names = []
+    for v in voices:
+        # v.id is the stable selector; v.name may vary by platform
+        names.append(f"{v.id}::{getattr(v, 'name', '')}")
+    return names
+
+def select_voice(engine, prefer: Optional[str]) -> None:
+    """
+    prefer can be: 'any', 'female', 'male', a substring, or an exact pyttsx3 voice id.
+    If not found, keep default.
+    """
+    if not prefer or prefer.lower() == "any":
+        return
+    prefer_lower = prefer.lower()
+
+    # Try match by gender hint or substring in name
+    chosen = None
+    for v in engine.getProperty("voices"):
+        name = (getattr(v, "name", "") or "").lower()
+        vid = (getattr(v, "id", "") or "").lower()
+        if prefer_lower in ("female", "woman", "f"):
+            if "female" in name or "zira" in name or "susan" in name:
+                chosen = v.id
+                break
+        elif prefer_lower in ("male", "man", "m"):
+            if "male" in name or "david" in name or "george" in name:
+                chosen = v.id
+                break
+        # substring match
+        if prefer_lower in name or prefer_lower in vid:
+            chosen = v.id
+            break
+
+    if chosen:
+        try:
+            engine.setProperty("voice", chosen)
+        except Exception:
+            pass  # keep default
+
+def synthesize_chunk_to_wav(engine, text: str, out_wav: Path) -> None:
+    engine.save_to_file(text, str(out_wav))
+    engine.runAndWait()
+
+def synthesize_chapter(engine, chapter_text: str, out_wav: Path) -> None:
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    pieces = chunk_text_for_tts(chapter_text, max_chars=1800)
+    # If multiple chunks, make temporary wavs and (optionally) join
+    if len(pieces) == 1:
+        synthesize_chunk_to_wav(engine, pieces[0], out_wav)
+        return
+
+    temp_dir = out_wav.parent / f"{out_wav.stem}_chunks"
+    temp_dir.mkdir(exist_ok=True)
+    chunk_paths = []
+    for i, piece in enumerate(pieces, 1):
+        p = temp_dir / f"part_{i:03d}.wav"
+        synthesize_chunk_to_wav(engine, piece, p)
+        chunk_paths.append(p)
+
+    if HAVE_PYDUB:
+        combined = sum(AudioSegment.from_wav(p) for p in chunk_paths)
+        combined.export(out_wav, format="wav")
+    else:
+        # Minimal fallback: concatenate bytes (WAV headers make this nontrivial),
+        # so we just keep the first chunk to avoid corrupt output.
+        # Users should install pydub+ffmpeg for perfect concatenation.
+        os.replace(chunk_paths[0], out_wav)
+    # Clean up temp chunks
+    for p in chunk_paths:
+        try:
+            p.unlink()
+        except Exception:
+            pass
+    try:
+        temp_dir.rmdir()
+    except Exception:
+        pass
+
+def maybe_normalize(wav_path: Path) -> None:
+    if not HAVE_PYDUB:
+        return
+    audio = AudioSegment.from_wav(wav_path)
+    audio = effects.normalize(audio)
+    audio.export(wav_path, format="wav")
+
+def maybe_add_ambience(wav_path: Path, mix_db: float = -28.0) -> None:
+    """
+    Adds a *very* subtle sine pad under the narration to mask silence.
+    Requires pydub. Skip if unavailable.
+    """
+    if not HAVE_PYDUB:
+        return
+    voice = AudioSegment.from_wav(wav_path)
+    duration_ms = len(voice)
+
+    # Gentle, low-volume pad: 220 Hz with slow 10s pulsing
+    base = Sine(220).to_audio_segment(duration=duration_ms).apply_gain(mix_db)
+    # Light pulsing by applying gain changes every ~10 seconds
+    step = 10_000
+    layered = AudioSegment.silent(duration=0)
+    for i in range(0, duration_ms, step):
+        seg = base[i:i + step]
+        # slight variation
+        if (i // step) % 2 == 0:
+            seg = seg.apply_gain(-2)
+        layered += seg
+
+    mixed = voice.overlay(layered)
+    mixed.export(wav_path, format="wav")
+
+def export_collection(chapter_wavs: List[Path], out_path: Path, fmt: str) -> Path:
+    """
+    Export full book as single file in desired format.
+    - 'wav' always supported
+    - 'mp3' requires pydub + ffmpeg
+    Returns final path.
+    """
+    fmt = fmt.lower()
+    if fmt not in {"wav", "mp3"}:
+        fmt = "wav"
+
+    if fmt == "wav":
+        # Concatenate WAVs (best via pydub)
+        if HAVE_PYDUB:
+            combined = sum(AudioSegment.from_wav(p) for p in chapter_wavs)
+            combined.export(out_path.with_suffix(".wav"), format="wav")
+            return out_path.with_suffix(".wav")
+        else:
+            # Minimal fallback: export just the first chapter to avoid corrupt headers
+            first = chapter_wavs[0]
+            dest = out_path.with_suffix(".wav")
+            if dest != first:
+                os.replace(first, dest)
+            return dest
+
+    # MP3
+    if fmt == "mp3":
+        if not HAVE_PYDUB:
+            print("[EchoVerse] pydub/ffmpeg not available; falling back to WAV.", file=sys.stderr)
+            return export_collection(chapter_wavs, out_path, "wav")
+        combined = sum(AudioSegment.from_wav(p) for p in chapter_wavs)
+        combined.export(out_path.with_suffix(".mp3"), format="mp3")
+        return out_path.with_suffix(".mp3")
+
+    # Should not reach
+    return out_path
+
+
+# ---------------------------
+# Main pipeline
+# ---------------------------
+def build_audiobook(
+    input_text_path: Path,
+    title: str,
+    voice_pref: str = "any",
+    rate_wpm: int = 170,
+    add_bgm: bool = False,
+    fmt: str = "mp3",
+    outdir: Path = Path("output")
+) -> Path:
+    text = read_input_text(input_text_path)
+    chapters = split_into_chapters(text)
+    print(f"[EchoVerse] Chapters detected: {len(chapters)}")
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    book_slug = safe_filename(title or input_text_path.stem or "Echo_Verse_Book")
+    temp_wavs = []
+
+    # Init TTS
+    engine = pyttsx3.init()
+    select_voice(engine, voice_pref)
+    engine.setProperty("rate", int(rate_wpm))
+    engine.setProperty("volume", 1.0)
+
+    # Synthesize each chapter
+    for idx, chapter in enumerate(chapters, 1):
+        ch_name = f"{book_slug}_ch{idx:03d}.wav"
+        ch_path = outdir / ch_name
+        print(f"[EchoVerse] Synthesizing Chapter {idx} -> {ch_path.name}")
+        synthesize_chapter(engine, chapter, ch_path)
+        maybe_normalize(ch_path)
+        if add_bgm:
+            maybe_add_ambience(ch_path, mix_db=-30.0)
+        temp_wavs.append(ch_path)
+
+    # Export collection
+    final_path = export_collection(temp_wavs, outdir / book_slug, fmt)
+
+    # Optionally keep per-chapter WAVs; here we keep them for navigation.
+    print(f"[EchoVerse] Done. Final file: {final_path}")
+    if fmt.lower() != "wav" or not HAVE_PYDUB:
+        print("[EchoVerse] Tip: Install 'pydub' + ffmpeg for better concatenation/MP3 export.")
+
+    # List available voices (helpful for user)
+    try:
+        vnames = list_voices(engine)
+        print(f"[EchoVerse] Voices available ({len(vnames)}):")
+        for v in vnames[:10]:
+            print(f"  - {v}")
+        if len(vnames) > 10:
+            print("  ... (truncated)")
+    except Exception:
+        pass
+
+    return final_path
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Echo Verse — AI-powered Audiobook")
+    p.add_argument("--input", required=True, help="Path to a .txt file with your book/content")
+    p.add_argument("--title", default="", help="Audiobook title (used for file naming)")
+    p.add_argument("--voice", default="any", help="Voice preference: any | male | female | substring | voice-id")
+    p.add_argument("--rate", type=int, default=170, help="Speech rate words-per-minute (e.g., 150-200)")
+    p.add_argument("--bgm", action="store_true", help="Add subtle ambient pad under narration (needs pydub)")
+    p.add_argument("--format", default="mp3", choices=["mp3", "wav"], help="Output format (mp3 needs pydub+ffmpeg)")
+    p.add_argument("--outdir", default="output", help="Output directory")
+    return p.parse_args(argv)
+
+
+def main():
+    args = parse_args()
+    input_path = Path(args.input).expanduser().resolve()
+    outdir = Path(args.outdir).expanduser().resolve()
+
+    try:
+        build_audiobook(
+            input_text_path=input_path,
+            title=args.title or input_path.stem,
+            voice_pref=args.voice,
+            rate_wpm=args.rate,
+            add_bgm=args.bgm,
+            fmt=args.format,
+            outdir=outdir,
+        )
+    except Exception as e:
+        print(f"[EchoVerse] Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
